@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Přepis</title>
+<!-- Záměrně bez režimu "web app": ikona z plochy se má otevřít v Safari, kde funguje mikrofon. -->
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex; flex-direction: column; height: 100vh; height: 100dvh;
+    background: #fff; color: #000;
+    font-family: -apple-system, "Helvetica Neue", Arial, sans-serif;
+  }
+  #text {
+    flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch;
+    padding: 24px 32px; font-size: var(--size, 56px); line-height: 1.25;
+  }
+  #text p { margin: 0 0 .45em; color: #595959; overflow-wrap: anywhere; }
+  #text p.last { color: #000; font-weight: 700; }
+  #hint { color: #595959; }
+  #msg { display: none; padding: 14px 32px; background: #ffe08a; font-size: 26px; }
+  #down {
+    display: none; align-self: center; margin: 8px; padding: 12px 28px;
+    font-size: 26px; background: #000; color: #fff;
+  }
+  footer {
+    display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px;
+    padding: 8px 16px calc(12px + env(safe-area-inset-bottom));
+  }
+  button { border: 0; border-radius: 999px; font: inherit; font-weight: 700; touch-action: manipulation; }
+  #main {
+    grid-column: 2; width: min(460px, 56vw); height: 92px; font-size: 34px; letter-spacing: .03em;
+    background: #d0021b; color: #fff; display: flex; align-items: center; justify-content: center; gap: 18px;
+  }
+  #main.on { background: #000; }
+  .wave { display: none; align-items: center; gap: 5px; height: 48px; transform: scaleY(.35); transition: transform .3s; }
+  #main.on .wave { display: flex; }
+  #main.voice .wave { transform: scaleY(1); }
+  .wave i { width: 5px; height: 100%; border-radius: 3px; background: #fff; animation: w .9s ease-in-out infinite alternate; }
+  .wave i:nth-child(2) { animation-duration: .6s; animation-delay: -.3s; }
+  .wave i:nth-child(3) { animation-duration: .75s; animation-delay: -.5s; }
+  .wave i:nth-child(4) { animation-duration: .55s; animation-delay: -.2s; }
+  .wave i:nth-child(5) { animation-duration: .8s; animation-delay: -.7s; }
+  @keyframes w { from { transform: scaleY(.2); } to { transform: scaleY(1); } }
+  #size { grid-column: 3; justify-self: end; display: flex; gap: 8px; }
+  #size button { width: 60px; height: 60px; font-size: 22px; background: #f0f0f0; color: #444; }
+  @media (max-width: 700px) {
+    #main { width: 58vw; height: 76px; font-size: 22px; gap: 10px; }
+    .wave { height: 34px; gap: 3px; } .wave i { width: 3px; }
+    #size { flex-direction: column-reverse; gap: 4px; }
+    #size button { width: 44px; height: 44px; font-size: 17px; }
+    footer { gap: 6px; padding-left: 8px; padding-right: 8px; }
+    #text { padding: 16px; }
+  }
+</style>
+</head>
+<body>
+<div id="text"><div id="hint">Klepněte na červené tlačítko.</div><div id="lines"></div></div>
+<button id="down">↓ Nejnovější</button>
+<div id="msg" role="alert"></div>
+<footer>
+  <button id="main"><span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span><span id="label">POSLOUCHAT</span><span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span></button>
+  <div id="size">
+    <button id="minus" aria-label="Menší písmo">A−</button>
+    <button id="plus" aria-label="Větší písmo">A+</button>
+  </div>
+</footer>
+
+<script>
+(function () {
+  "use strict";
+
+  // Délka pauzy, po které začne nový řádek. Jde změnit v adrese: ?pauza=2
+  var p = parseFloat(new URLSearchParams(location.search).get("pauza"));
+  var PAUSE_MS = p >= 0.5 && p <= 10 ? p * 1000 : 1300;
+  var SILENT_MS = 45000; // po takové době bez výsledku se poslech pro jistotu obnoví
+
+  var $ = function (id) { return document.getElementById(id); };
+  var box = $("text"), lines = $("lines"), hint = $("hint"), msg = $("msg"),
+      down = $("down"), main = $("main"), label = $("label");
+  var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+  /* ---------- text ---------- */
+  var live = null;        // řádek, do kterého se právě píše
+  var prev = [];          // všechna slova z posledního výsledku
+  var done = 0;           // kolik z nich už je v hotových řádcích
+  var pauseTimer = 0;
+  var follow = true;
+
+  function show(words) {
+    if (!words.length) return;
+    var s = words.join(" ");
+    s = s.charAt(0).toLocaleUpperCase("cs") + s.slice(1);
+    if (!live) {
+      var old = lines.querySelector(".last");
+      if (old) old.classList.remove("last");
+      live = document.createElement("p");
+      live.className = "last";
+      lines.appendChild(live);
+    }
+    live.textContent = s;
+    hint.style.display = "none";
+    scroll();
+  }
+
+  // Vlnky se zvednou, když přicházejí slova. Hlasitost měřit nejde: druhé
+  // použití mikrofonu by na iPadu mohlo přerušit přepis.
+  var voiceTimer = 0;
+  function voice() {
+    main.classList.add("voice");
+    clearTimeout(voiceTimer);
+    voiceTimer = setTimeout(function () { main.classList.remove("voice"); }, 900);
+  }
+
+  function endLine() {
+    clearTimeout(pauseTimer);
+    live = null;
+    done = prev.length;
+  }
+
+  // Safari někdy uprostřed poslechu začne přepis od nuly.
+  function isReset(words) {
+    if (!prev.length) return false;
+    if (prev.length - words.length >= 3) return true;
+    if (!done) return false;
+    var k = Math.min(prev.length, words.length), same = 0;
+    for (var i = 0; i < k; i++) {
+      if (prev[i].toLowerCase() === words[i].toLowerCase()) same++;
+    }
+    return same / k < 0.34;
+  }
+
+  function onWords(words) {
+    if (!words.length) return;
+    if (words.join(" ") === prev.join(" ")) return;
+    if (isReset(words)) { endLine(); done = 0; }
+    prev = words;
+    if (words.length <= done) return;
+    show(words.slice(done));
+    voice();
+    clearTimeout(pauseTimer);
+    pauseTimer = setTimeout(endLine, PAUSE_MS);
+  }
+
+  function scroll() {
+    if (follow) box.scrollTop = box.scrollHeight;
+    else down.style.display = "block";
+  }
+  box.addEventListener("scroll", function () {
+    follow = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+    if (follow) down.style.display = "none";
+  });
+  down.onclick = function () { follow = true; down.style.display = "none"; scroll(); };
+
+  /* ---------- poslech ---------- */
+  var on = false, rec = null, startedAt = 0, lastEvent = 0, fails = 0, restartTimer = 0;
+
+  function message(t) {
+    msg.textContent = t || "";
+    msg.style.display = t ? "block" : "none";
+    scroll();
+  }
+
+  function listen() {
+    clearTimeout(restartTimer);
+    if (!on || rec) return;
+    var r = new SR();
+    r.lang = "cs-CZ";
+    r.continuous = true;
+    r.interimResults = true;
+    r.onresult = function (e) {
+      if (r !== rec) return;
+      lastEvent = Date.now();
+      fails = 0;
+      message("");
+      var all = "";
+      for (var i = 0; i < e.results.length; i++) all += " " + e.results[i][0].transcript;
+      onWords(all.split(/\s+/).filter(Boolean));
+    };
+    r.onerror = function (e) {
+      if (r !== rec) return;
+      if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+        stop(true);
+        message("Mikrofon není povolený. Klepněte znovu na POSLOUCHAT a dejte Povolit. V Nastavení musí být zapnutá Siri a Diktování.");
+      } else if (e.error === "audio-capture") {
+        stop(true);
+        message("Mikrofon nefunguje nebo ho používá jiná aplikace.");
+      } else if (e.error === "network") {
+        fails = Math.max(fails, 3);
+      }
+    };
+    r.onend = function () { if (r === rec) ended(); };
+    rec = r;
+    startedAt = lastEvent = Date.now();
+    try { r.start(); } catch (err) { ended(); }
+  }
+
+  function ended() {
+    rec = null;
+    endLine();
+    prev = []; done = 0;
+    if (!on) return;
+    fails = Date.now() - startedAt < 1000 ? fails + 1 : (fails >= 3 ? fails : 0);
+    if (fails >= 3) message("Přepis se nedaří spustit. Zkontrolujte Wi-Fi.");
+    restartTimer = setTimeout(listen, fails >= 3 ? 3000 : 150);
+  }
+
+  function drop() { // zahodí současné spojení, i když už neodpovídá
+    var r = rec;
+    if (!r) return;
+    ended();
+    try { r.abort(); } catch (err) {}
+  }
+
+  function start() {
+    if (!SR) { message("Tento prohlížeč přepis řeči neumí. Otevřete stránku v Safari."); return; }
+    if (!keepText) { lines.textContent = ""; live = null; hint.style.display = ""; }
+    keepText = false;
+    follow = true; down.style.display = "none";
+    on = true; fails = 0;
+    message("");
+    label.textContent = "ZASTAVIT";
+    main.className = "on";
+    hint.textContent = "Poslouchám…";
+    awake();
+    listen();
+  }
+
+  // Text zmizí až s dalším poslechem. Po chybě (byChyba) zůstane i potom.
+  var keepText = false;
+  function stop(byChyba) {
+    keepText = !!byChyba;
+    on = false;
+    clearTimeout(restartTimer);
+    drop();
+    if (lock) { lock.release().catch(function () {}); lock = null; }
+    label.textContent = "POSLOUCHAT";
+    main.className = "";
+    hint.textContent = "Klepněte na červené tlačítko.";
+  }
+
+  var lastTap = 0;
+  main.onclick = function () {
+    if (Date.now() - lastTap < 600) return; // omylem dvojité klepnutí
+    lastTap = Date.now();
+    if (on) stop(); else start();
+  };
+
+  setInterval(function () {
+    if (on && rec && Date.now() - lastEvent > SILENT_MS) drop();
+  }, 5000);
+
+  /* ---------- displej nezhasíná, dokud se poslouchá ---------- */
+  var lock = null;
+  function awake() {
+    if (!navigator.wakeLock) return;
+    navigator.wakeLock.request("screen").then(function (l) {
+      if (on) lock = l; else l.release();
+    }).catch(function () {});
+  }
+  document.addEventListener("visibilitychange", function () {
+    if (!on) return;
+    if (document.hidden) { drop(); clearTimeout(restartTimer); }
+    else { awake(); listen(); }
+  });
+
+  /* ---------- velikost písma ---------- */
+  var size = 56;
+  try { size = parseInt(localStorage.getItem("size"), 10) || 56; } catch (err) {}
+  function setSize(n) {
+    size = Math.max(28, Math.min(120, n));
+    document.documentElement.style.setProperty("--size", size + "px");
+    try { localStorage.setItem("size", size); } catch (err) {}
+    scroll();
+  }
+  $("plus").onclick = function () { setSize(size + 8); };
+  $("minus").onclick = function () { setSize(size - 8); };
+  setSize(size);
+})();
+</script>
+</body>
+</html>
